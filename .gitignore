@@ -1,0 +1,6 @@
+# Claves y direcciones reales.
+secrets.yaml
+
+# Lo que genera ESPHome al compilar.
+.esphome/
+*.bin

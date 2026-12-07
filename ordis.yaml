@@ -1,0 +1,1257 @@
+############################################################
+#                                                          #
+#                          ORDIS                           #
+#             Asistente de Voz Local ESP32-S3              #
+#                                                          #
+#  Hardware                                                #
+#  --------                                                #
+#  • ESP32-S3 DevKitC-1 N16R8                              #
+#  • INMP441 (micrófono I2S)                               #
+#  • MAX98357A (amplificador I2S)                          #
+#  • HLK-LD2420 (presencia, UART)                          #
+#  • BME280 (I²C)                                          #
+#  • OLED 1.3" SH1106 (I²C)                                #
+#  • GL5528 (LDR)                                          #
+#  • KY-040 (encoder)                                      #
+#  • KY-005 + KY-022 (IR)                                  #
+#  • RF 433 MHz superheterodino                            #
+#  • LED RGB + botón push-to-talk                          #
+#                                                          #
+#  Firmware                                                #
+#  --------                                                #
+#  • ESPHome 2026.7.x                                      #
+#  • Framework ESP-IDF                                     #
+#                                                          #
+#  Servidor                                                #
+#  --------                                                #
+#  • Whisper -> Ollama -> Piper (Wyoming, local)           #
+#                                                          #
+############################################################
+
+############################################################
+# MAPA DE PINES
+############################################################
+# Coincide con el armado en placas perforadas: la placa 1 va
+# en la fila de pines 3V3 del ESP32 y la placa 2 en la fila
+# de TX/RX. Pines que NO se deben usar en la N16R8:
+#   • GPIO26-32: memoria flash
+#   • GPIO33-37: PSRAM octal
+#   • GPIO0, 3, 45, 46: pines de arranque (strapping)
+#   • GPIO19, 20: USB
+#   • GPIO48: LED RGB integrado de la placa
+#
+#   Placa 1 (lado 3V3)               Placa 2 (lado TX/RX)
+#   ------------------               --------------------
+#   GPIO4   LDR (luz)                GPIO1   LED rojo
+#   GPIO5   Mic WS                   GPIO2   LED verde
+#   GPIO6   Mic SCK                  GPIO42  LED azul
+#   GPIO7   Mic SD                   GPIO41  RF emisor
+#   GPIO15  Switch LD2420            GPIO40  IR emisor
+#   GPIO16  SD del amplificador      GPIO39  RF receptor
+#   GPIO17  UART TX -> LD2420 RX     GPIO38  IR receptor
+#   GPIO18  UART RX <- LD2420 TX     GPIO47  Botón PTT
+#   GPIO8   I2C SDA                  GPIO21  Pulsador encoder
+#   GPIO9   I2C SCL
+#   GPIO10  Amp DIN
+#   GPIO11  Amp BCLK
+#   GPIO12  Amp LRC
+#   GPIO13  Encoder CLK
+#   GPIO14  Encoder DT
+
+############################################################
+# CONFIGURACIÓN DEL PROYECTO
+############################################################
+
+substitutions:
+
+  #########################################
+  # IDENTIFICACIÓN
+  #########################################
+
+  device_name: ordis
+
+  friendly_name: Ordis
+
+  #########################################
+  # RED
+  #########################################
+
+  ip: !secret ordis_ip
+
+  ############################################################
+  # LOGGING
+  ############################################################
+  # DEBUG mientras capturas los códigos IR/RF y ajustas todo.
+  # Cuando el proyecto quede estable, bajarlo a INFO.
+
+  log_level: DEBUG
+
+  #########################################
+  # TIEMPOS
+  #########################################
+
+  # Tiempo sin presencia antes de apagar la wake word. Da margen
+  # para que no se apague si el LD2420 te pierde un momento
+  # (por ejemplo, si te quedas muy quieto).
+  presence_off_delay: 30s
+
+  # Tiempo máximo que se espera a que termine de sonar una
+  # respuesta antes de volver a escuchar. Las respuestas largas
+  # de Ollama pueden durar bastante; con 5s se cortaban a la
+  # mitad y el buffer de audio quedaba atascado.
+  response_max_time: 60s
+
+  # Cuánto tiempo (en ms) se muestra la barra de volumen en la
+  # pantalla después de girar el encoder.
+  volume_overlay_ms: "2000"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  comment: Asistente de voz local con ESP32-S3
+  project:
+    name: franco.ordis
+    version: "1.0.0"
+
+  ############################################################
+  # SECUENCIA DE ARRANQUE
+  ############################################################
+  # El micrófono necesita un primer arranque "real" para quedar
+  # inicializado; sin esto, la wake word no respondía a la
+  # presencia hasta que se usaba Assist una vez. Por eso se
+  # enciende y apaga la wake word un par de segundos al arrancar.
+  # Después se activa solo si ya hay alguien en la habitación:
+  # el on_press del LD2420 detecta la LLEGADA de alguien, no a
+  # quien ya estaba ahí cuando el ESP32 se reinició.
+
+  on_boot:
+    priority: -100
+    then:
+      # Pulso de calentamiento del micrófono.
+      - micro_wake_word.start:
+      - delay: 2s
+      - micro_wake_word.stop:
+      - delay: 500ms
+
+      # Si ya había alguien al arrancar, escuchar de inmediato.
+      - if:
+          condition:
+            binary_sensor.is_on: presence
+          then:
+            - micro_wake_word.start:
+
+esp32:
+  board: esp32-s3-devkitc-1
+
+  framework:
+    type: esp-idf
+
+############################################################
+# PSRAM
+############################################################
+# La placa es N16R8: 8 MB de PSRAM octal. La usan el modelo de
+# wake word, los buffers de audio y la pantalla.
+
+psram:
+
+  mode: octal
+
+  speed: 80MHz
+
+############################################################
+# LOGGER
+############################################################
+
+logger:
+  level: ${log_level}
+
+############################################################
+# API
+############################################################
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+############################################################
+# OTA
+############################################################
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+############################################################
+# WIFI
+############################################################
+
+wifi:
+
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  fast_connect: true
+
+  manual_ip:
+    static_ip: ${ip}
+    gateway: !secret red_gateway
+    subnet: !secret red_subnet
+
+# Nota: se quitó captive_portal. Sin un ap: de respaldo nunca
+# llegaba a activarse, así que no hacía nada. Si algún día
+# quieres un AP de emergencia para cambiar el WiFi sin USB,
+# agrega ap: (con contraseña) y vuelve a poner captive_portal:.
+
+############################################################
+# HORA
+############################################################
+# La pantalla en reposo muestra la hora de Home Assistant.
+
+time:
+
+  - platform: homeassistant
+
+    id: ha_time
+
+############################################################
+# I2C
+############################################################
+# Dispositivos en el bus:
+#   • 0x76 -> BME280
+#   • 0x3C -> OLED 1.3" (SH1106)
+
+i2c:
+
+  sda: GPIO8
+
+  scl: GPIO9
+
+  scan: true
+
+  # 400 kHz en vez de los 50 kHz por defecto: la pantalla envía
+  # 1 KB completo en cada refresco y a 50 kHz las animaciones se
+  # ven lentas. El BME280 soporta 400 kHz sin problema.
+  frequency: 400kHz
+
+############################################################
+# UART (LD2420)
+############################################################
+
+uart:
+
+  tx_pin: GPIO17
+
+  rx_pin: GPIO18
+
+  baud_rate: 115200
+
+############################################################
+# VARIABLES GLOBALES
+############################################################
+
+globals:
+
+  ############################################################
+  # CALIBRACIÓN AUTOMÁTICA DE LUZ
+  ############################################################
+  # Guardan el voltaje más oscuro y más brillante que ha visto
+  # la LDR. El porcentaje de luz se calcula contra ese rango, así
+  # que se ajusta solo a la habitación. restore_value: yes para
+  # no perder la calibración al reiniciar. Si un evento puntual
+  # la descalibra (una linterna directa), usa el botón
+  # "Reset Calibración Luz".
+
+  - id: luz_min
+
+    type: float
+
+    restore_value: yes
+
+    initial_value: "999.0"
+
+  - id: luz_max
+
+    type: float
+
+    restore_value: yes
+
+    initial_value: "-999.0"
+
+  ############################################################
+  # ESTADO DE ORDIS
+  ############################################################
+  # Lo usa la pantalla para saber qué animación mostrar:
+  #   0 -> reposo (hora, temperatura y humedad)
+  #   1 -> escuchando
+  #   2 -> pensando
+  #   3 -> respondiendo
+
+  - id: estado_ordis
+
+    type: int
+
+    restore_value: no
+
+    initial_value: "0"
+
+  #########################################
+  # Último cambio de volumen (ms)
+  #########################################
+
+  - id: ultimo_cambio_volumen
+
+    type: uint32_t
+
+    restore_value: no
+
+    initial_value: "0"
+
+############################################################
+# SALIDAS (LED RGB DE ESTADO)
+############################################################
+# LED RGB de cátodo común, con una resistencia de 220Ω por color
+# (placa 2). Si fuera de ánodo común, agrega inverted: true a
+# las tres salidas.
+
+output:
+
+  - platform: ledc
+
+    pin: GPIO1
+
+    id: led_red_output
+
+  - platform: ledc
+
+    pin: GPIO2
+
+    id: led_green_output
+
+  - platform: ledc
+
+    pin: GPIO42
+
+    id: led_blue_output
+
+light:
+
+  - platform: rgb
+
+    id: led_estado
+
+    name: "LED Estado Asistente"
+
+    red: led_red_output
+
+    green: led_green_output
+
+    blue: led_blue_output
+
+    internal: true
+
+    effects:
+      # Se usa mientras Ordis "piensa" (esperando a Ollama).
+      - pulse:
+          name: "Respirando"
+          transition_length: 1s
+          update_interval: 1s
+          min_brightness: 30%
+          max_brightness: 100%
+
+############################################################
+# INTERRUPTORES
+############################################################
+
+switch:
+
+  ############################################################
+  # MUTE DEL AMPLIFICADOR (pin SD del MAX98357A)
+  ############################################################
+  # Con el pin SD siempre activo, el amplificador amplificaba el
+  # ruido de las líneas I2S al iniciar y sonaba estática. Ahora
+  # queda en mute (LOW) por defecto y solo se activa mientras
+  # suena algo: el ding, una respuesta o un anuncio.
+
+  - platform: gpio
+
+    pin: GPIO16
+
+    id: speaker_enable
+
+    name: "Speaker Enable"
+
+    restore_mode: ALWAYS_OFF
+
+  ############################################################
+  # ALIMENTACIÓN DEL LD2420 (2N3906 + BC547)
+  ############################################################
+  # Corta la alimentación del sensor, por ejemplo para silenciar
+  # su zumbido de noche con una automatización en HA. Circuito:
+  #
+  #   2N3906 (PNP, Q1):
+  #     Emisor   -> 3V3
+  #     Base     <- R (220Ω) <- este pin GPIO
+  #     Colector -> VIN del LD2420
+  #
+  #   BC547 (NPN, Q2):
+  #     Base     <- R (10k) <- este mismo pin GPIO
+  #     Colector -> VIN del LD2420
+  #     Emisor   -> GND
+  #
+  # GPIO en LOW  -> Q1 conduce y Q2 corta -> sensor encendido.
+  # GPIO en HIGH -> Q1 corta y Q2 conduce -> VIN anclado a GND.
+  # Sin Q2, VIN quedaba en ~1.9 V por la fuga que entra por la
+  # línea UART, y el sensor nunca se apagaba de verdad.
+  # Por eso inverted: true (switch ON = GPIO en LOW).
+  #
+  # ALWAYS_ON: si el sensor arranca sin alimentación, el
+  # componente ld2420 queda en FAILED hasta el siguiente
+  # reinicio (bug conocido de ESPHome, issue #15472).
+
+  - platform: gpio
+
+    pin: GPIO15
+
+    id: ld2420_power
+
+    name: "LD2420 Power"
+
+    inverted: true
+
+    restore_mode: ALWAYS_ON
+
+############################################################
+# SENSORES
+############################################################
+
+sensor:
+
+  - platform: wifi_signal
+
+    name: "WiFi"
+
+    entity_category: diagnostic
+
+  - platform: uptime
+
+    name: "Uptime"
+
+    entity_category: diagnostic
+
+  - platform: internal_temperature
+
+    name: "ESP Temp"
+
+    entity_category: diagnostic
+
+  ############################################################
+  # BME280 (TEMPERATURA Y HUMEDAD)
+  ############################################################
+
+  - platform: bme280_i2c
+
+    address: 0x76
+
+    update_interval: 60s
+
+    temperature:
+      id: temp_hab
+
+      name: "Temperatura Habitación"
+
+    humidity:
+      id: hum_hab
+
+      name: "Humedad Habitación"
+
+  ############################################################
+  # GL5528 (LUZ)
+  ############################################################
+  # Divisor con la LDR: el voltaje sube con más luz. El
+  # porcentaje se calcula contra el rango min/max aprendido
+  # (ver globals: luz_min / luz_max).
+
+  - platform: adc
+
+    pin: GPIO4
+
+    name: "Luz Habitacion"
+
+    attenuation: auto
+
+    unit_of_measurement: "%"
+
+    update_interval: 10s
+
+    filters:
+      - median:
+          window_size: 10
+          send_every: 5
+
+      - lambda: |-
+
+          /******************************************************
+           * Aprendizaje del rango
+           ******************************************************/
+
+          if (x < id(luz_min))
+            id(luz_min) = x;
+
+          if (x > id(luz_max))
+            id(luz_max) = x;
+
+          float rango =
+              id(luz_max) - id(luz_min);
+
+          // Todavía no hay rango suficiente para calcular nada.
+          if (rango < 0.01)
+            return 50.0;
+
+          /******************************************************
+           * Porcentaje
+           ******************************************************/
+
+          float val =
+              (x - id(luz_min)) * 100.0 / rango;
+
+          if (val < 0)
+            val = 0;
+
+          if (val > 100)
+            val = 100;
+
+          return val;
+
+  ############################################################
+  # LD2420 (DISTANCIA)
+  ############################################################
+
+  - platform: ld2420
+
+    moving_distance:
+      name: "Moving Distance"
+
+  ############################################################
+  # ENCODER ROTATORIO (KY-040) = VOLUMEN
+  ############################################################
+  # Cada paso sube o baja el volumen y guarda el momento del
+  # cambio, para que la pantalla muestre la barra de volumen
+  # durante ${volume_overlay_ms} ms.
+
+  - platform: rotary_encoder
+
+    id: encoder
+
+    name: "Encoder"
+
+    internal: true
+
+    pin_a: GPIO13
+
+    pin_b: GPIO14
+
+    on_clockwise:
+      - media_player.volume_up: ordis_media
+      - lambda: 'id(ultimo_cambio_volumen) = millis();'
+
+    on_anticlockwise:
+      - media_player.volume_down: ordis_media
+      - lambda: 'id(ultimo_cambio_volumen) = millis();'
+
+############################################################
+# LD2420 (SENSOR DE PRESENCIA)
+############################################################
+
+ld2420:
+
+############################################################
+# SENSORES BINARIOS Y BOTONES FÍSICOS
+############################################################
+
+binary_sensor:
+
+  ############################################################
+  # PRESENCIA (LD2420)
+  ############################################################
+  # La wake word solo escucha cuando hay alguien:
+  # llega alguien -> se activa la wake word.
+  # se va        -> espera ${presence_off_delay} y, si sigue sin
+  #                 nadie, la apaga.
+  # No se activa si Ordis está en plena conversación, para no
+  # pelear con el voice_assistant por el micrófono.
+
+  - platform: ld2420
+
+    has_target:
+      id: presence
+
+      name: "Presence"
+
+      on_press:
+        then:
+          - if:
+              condition:
+                and:
+                  - not:
+                      - micro_wake_word.is_running:
+                  - not:
+                      - voice_assistant.is_running:
+              then:
+                - micro_wake_word.start:
+
+      on_release:
+        then:
+          - delay: ${presence_off_delay}
+          - if:
+              condition:
+                binary_sensor.is_off: presence
+              then:
+                - micro_wake_word.stop:
+
+  ############################################################
+  # BOTÓN PUSH-TO-TALK
+  ############################################################
+  # Un toque: suena el ding y Ordis escucha sin decir
+  # "Hey Ordis". Otro toque mientras está activo: cancela.
+  # Conectado entre GPIO47 y GND, con el pull-up interno.
+
+  - platform: gpio
+
+    id: boton_ptt
+
+    name: "Boton PTT"
+
+    internal: true
+
+    pin:
+      number: GPIO47
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+
+    filters:
+      - delayed_on: 30ms   # antirrebote
+
+    on_press:
+      - if:
+          condition:
+            voice_assistant.is_running:
+          then:
+            - voice_assistant.stop:
+          else:
+            # Libera el micrófono antes de iniciar el pipeline.
+            - micro_wake_word.stop:
+            - script.execute: sonar_ding
+            - script.wait: sonar_ding
+            - voice_assistant.start:
+
+  ############################################################
+  # PULSADOR DEL ENCODER = CANCELAR
+  ############################################################
+
+  - platform: gpio
+
+    id: boton_encoder
+
+    name: "Boton Encoder"
+
+    internal: true
+
+    pin:
+      number: GPIO21
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+
+    filters:
+      - delayed_on: 30ms   # antirrebote
+
+    on_press:
+      - if:
+          condition:
+            voice_assistant.is_running:
+          then:
+            - voice_assistant.stop:
+
+############################################################
+# LD2420 - CONFIGURACIÓN DESDE HOME ASSISTANT
+############################################################
+
+select:
+
+  - platform: ld2420
+
+    operating_mode:
+      name: "Operating Mode"
+
+number:
+
+  - platform: ld2420
+
+    presence_timeout:
+      name: "Detection Presence Timeout"
+
+    min_gate_distance:
+      name: "Detection Gate Minimum"
+
+    max_gate_distance:
+      name: "Detection Gate Maximum"
+
+    gate_select:
+      name: "Select Gate to Set"
+
+    still_threshold:
+      name: "Set Still Threshold Value"
+
+    move_threshold:
+      name: "Set Move Threshold Value"
+
+############################################################
+# BOTONES
+############################################################
+
+button:
+
+  - platform: ld2420
+
+    apply_config:
+      name: "Apply Config"
+
+    factory_reset:
+      name: "Factory Reset"
+
+    restart_module:
+      name: "Restart Module"
+
+    revert_config:
+      name: "Undo Edits"
+
+  #########################################
+  # Cancelar Ordis
+  #########################################
+
+  - platform: template
+
+    name: "Cancelar Ordis"
+
+    on_press:
+      - voice_assistant.stop:
+
+  #########################################
+  # Reset de la calibración de luz
+  #########################################
+
+  - platform: template
+
+    name: "Reset Calibración Luz"
+
+    on_press:
+      - lambda: |-
+          id(luz_min) = 999.0;
+          id(luz_max) = -999.0;
+
+  ############################################################
+  # CONTROLES IR / RF (PLANTILLAS)
+  ############################################################
+  # Cuando captures los códigos de tus controles (ver
+  # remote_receiver), descomenta y reemplaza los valores. Cada
+  # botón aparece en HA y se puede exponer a Ordis por voz.
+  #
+  # - platform: template
+  #   name: "TV Encender"
+  #   on_press:
+  #     - remote_transmitter.transmit_nec:
+  #         transmitter_id: ir_tx
+  #         address: 0x0000
+  #         command: 0x0000
+  #
+  # - platform: template
+  #   name: "Enchufe RF Encender"
+  #   on_press:
+  #     - remote_transmitter.transmit_rc_switch_raw:
+  #         transmitter_id: rf_tx
+  #         code: '000000000000000000000000'
+  #         protocol: 1
+
+############################################################
+# INFORMACIÓN DEL DISPOSITIVO
+############################################################
+
+text_sensor:
+
+  - platform: ld2420
+
+    fw_version:
+      name: "LD2420 Firmware"
+
+  - platform: version
+
+    name: "Version ESPHome"
+
+    entity_category: diagnostic
+
+  - platform: wifi_info
+
+    ip_address:
+      name: "IP ESP32"
+
+############################################################
+# PANTALLA OLED 1.3" (SH1106)
+############################################################
+# Las de 1.3" usan el controlador SH1106, no el SSD1306; por
+# eso model: "SH1106 128x64" aunque la plataforma se llame
+# ssd1306_i2c. Ojo con el orden de pines del módulo: VDD, GND,
+# SCK, SDA (la alimentación va primero).
+
+font:
+
+  - file: "gfonts://Roboto"
+
+    id: font_grande
+
+    size: 34
+
+  - file: "gfonts://Roboto"
+
+    id: font_chica
+
+    size: 14
+
+display:
+
+  - platform: ssd1306_i2c
+
+    id: oled
+
+    model: "SH1106 128x64"
+
+    address: 0x3C
+
+    # 250 ms es suficiente para que las animaciones se vean
+    # fluidas sin saturar el bus I2C.
+    update_interval: 250ms
+
+    lambda: |-
+
+      const int estado = id(estado_ordis);
+
+      /******************************************************
+       * ESCUCHANDO: círculos que se expanden
+       ******************************************************/
+
+      if (estado == 1)
+      {
+        int r = 6 + (millis() / 40) % 20;
+
+        it.circle(64, 28, r);
+        it.circle(64, 28, (r + 10) % 26 + 2);
+
+        it.print(64, 63, id(font_chica), TextAlign::BOTTOM_CENTER, "Escuchando");
+      }
+
+      /******************************************************
+       * PENSANDO: tres puntos que se turnan
+       ******************************************************/
+
+      else if (estado == 2)
+      {
+        int fase = (millis() / 250) % 3;
+
+        for (int i = 0; i < 3; i++)
+          it.filled_circle(44 + i * 20, 28, i == fase ? 6 : 3);
+
+        it.print(64, 63, id(font_chica), TextAlign::BOTTOM_CENTER, "Pensando");
+      }
+
+      /******************************************************
+       * RESPONDIENDO: barras tipo ecualizador
+       ******************************************************/
+
+      else if (estado == 3)
+      {
+        float t = millis() / 120.0f;
+
+        for (int i = 0; i < 9; i++)
+        {
+          int h = 4 + (int)(fabsf(sinf(t + i * 0.9f)) * 22);
+          it.filled_rectangle(19 + i * 10, 40 - h, 6, h);
+        }
+
+        it.print(64, 63, id(font_chica), TextAlign::BOTTOM_CENTER, "Respondiendo");
+      }
+
+      /******************************************************
+       * VOLUMEN: barra tras girar el encoder
+       ******************************************************/
+
+      else if (millis() - id(ultimo_cambio_volumen) < ${volume_overlay_ms})
+      {
+        float v = id(ordis_media).volume;
+
+        it.print(64, 0, id(font_chica), TextAlign::TOP_CENTER, "Volumen");
+        it.rectangle(14, 24, 100, 14);
+        it.filled_rectangle(14, 24, (int)(v * 100), 14);
+        it.printf(64, 63, id(font_chica), TextAlign::BOTTOM_CENTER, "%d%%", (int) roundf(v * 100));
+      }
+
+      /******************************************************
+       * REPOSO: hora, temperatura y humedad
+       ******************************************************/
+
+      else
+      {
+        auto ahora = id(ha_time).now();
+
+        // Desplaza todo unos píxeles cada minuto para que el
+        // OLED no se "queme" con la imagen fija.
+        int dx = 0;
+
+        if (ahora.is_valid())
+        {
+          dx = (ahora.minute % 5) - 2;
+          it.strftime(64 + dx, 0, id(font_grande), TextAlign::TOP_CENTER, "%H:%M", ahora);
+        }
+
+        if (!isnan(id(temp_hab).state))
+          it.printf(32 + dx, 63, id(font_chica), TextAlign::BOTTOM_CENTER, "%.1f°C", id(temp_hab).state);
+
+        if (!isnan(id(hum_hab).state))
+          it.printf(96 + dx, 63, id(font_chica), TextAlign::BOTTOM_CENTER, "%.0f%%", id(hum_hab).state);
+      }
+
+############################################################
+# INFRARROJO Y RF 433 MHz - EMISORES
+############################################################
+# IR: el KY-005 va con un BC547 como driver (más alcance que el
+# LED directo al GPIO). RF: carrier_duty_percent: 100% porque
+# el 433 MHz no usa portadora de 38 kHz como el IR.
+
+remote_transmitter:
+
+  - id: ir_tx
+
+    pin: GPIO40
+
+    carrier_duty_percent: 50%
+
+    non_blocking: true
+
+  - id: rf_tx
+
+    pin: GPIO41
+
+    carrier_duty_percent: 100%
+
+    non_blocking: true
+
+############################################################
+# INFRARROJO Y RF 433 MHz - RECEPTORES
+############################################################
+# Sirven para APRENDER los códigos: apunta el control al
+# receptor, presiona un botón y copia el código que aparece en
+# los logs. Cuando termines de capturar, cambia dump: a [] para
+# que el ruido (sobre todo del RF) no llene los logs.
+
+remote_receiver:
+
+  #########################################
+  # IR (KY-022)
+  #########################################
+
+  - id: ir_rx
+
+    pin:
+      number: GPIO38
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+
+    dump: all
+
+  #########################################
+  # RF 433 MHz (superheterodino)
+  #########################################
+  # Debe alimentarse a 3.3V; si fuera solo de 5V, su salida
+  # necesita un divisor (1k/2k) antes de llegar al GPIO.
+
+  - id: rf_rx
+
+    pin: GPIO39
+
+    dump: rc_switch
+
+    tolerance: 50%
+
+    filter: 250us
+
+    idle: 4ms
+
+############################################################
+# AUDIO
+############################################################
+
+i2s_audio:
+
+  #########################################
+  # Micrófono (INMP441)
+  #########################################
+
+  - id: i2s_mic
+
+    i2s_bclk_pin: GPIO6
+
+    i2s_lrclk_pin: GPIO5
+
+  #########################################
+  # Amplificador (MAX98357A)
+  #########################################
+
+  - id: i2s_spk
+
+    i2s_bclk_pin: GPIO11
+
+    i2s_lrclk_pin: GPIO12
+
+microphone:
+
+  - platform: i2s_audio
+
+    id: microfono
+
+    i2s_audio_id: i2s_mic
+
+    adc_type: external
+
+    i2s_din_pin: GPIO7
+
+speaker:
+
+  - platform: i2s_audio
+
+    id: parlante
+
+    i2s_audio_id: i2s_spk
+
+    dac_type: external
+
+    i2s_dout_pin: GPIO10
+
+    bits_per_sample: 32bit
+
+    # Con el valor por defecto (500 ms), si Piper tardaba en
+    # generar el siguiente fragmento, el parlante daba la
+    # reproducción por terminada antes de tiempo.
+    timeout: 8s
+
+############################################################
+# MEDIA PLAYER
+############################################################
+# Lo usan el ding, el volumen y los anuncios que envíes desde
+# Home Assistant. Activa el amplificador solo mientras suena
+# algo, así cualquier anuncio futuro queda cubierto sin tener
+# que encender speaker_enable a mano.
+
+media_player:
+
+  - platform: speaker
+
+    id: ordis_media
+
+    name: "ESP32 Speaker"
+
+    announcement_pipeline:
+      speaker: parlante
+
+    files:
+      - id: ding_sound
+        file: sounds/ding.wav
+
+    on_play:
+      - switch.turn_on: speaker_enable
+
+    on_announcement:
+      - switch.turn_on: speaker_enable
+
+    # No mutea si hay una conversación en curso: la respuesta
+    # de Ordis usa el parlante directo, no el media player.
+    on_idle:
+      - if:
+          condition:
+            not:
+              - voice_assistant.is_running:
+          then:
+            - switch.turn_off: speaker_enable
+
+############################################################
+# SCRIPTS
+############################################################
+
+script:
+
+  ############################################################
+  # DING
+  ############################################################
+  # Lo usan la wake word, el botón PTT y el fin de los
+  # temporizadores. Espera a que termine de sonar antes de
+  # devolver el control, para que el ding no quede grabado en
+  # lo que escucha Whisper.
+
+  - id: sonar_ding
+
+    then:
+      - switch.turn_on: speaker_enable
+      - media_player.speaker.play_on_device_media_file:
+          media_file: ding_sound
+          announcement: true
+      - wait_until:
+          condition:
+            media_player.is_announcing:
+          timeout: 1s
+      - wait_until:
+          condition:
+            not:
+              media_player.is_announcing:
+          timeout: 3s
+
+############################################################
+# ASISTENTE DE VOZ
+############################################################
+# Whisper -> Ollama -> Piper. Cada etapa cambia el color del LED
+# y la animación de la pantalla (ver globals: estado_ordis).
+
+voice_assistant:
+
+  microphone: microfono
+
+  speaker: parlante
+
+  #########################################
+  # Escuchando: azul
+  #########################################
+
+  on_listening:
+    - lambda: 'id(estado_ordis) = 1;'
+    - light.turn_on:
+        id: led_estado
+        red: 0%
+        green: 0%
+        blue: 100%
+        effect: "None"
+
+  #########################################
+  # Pensando: ámbar respirando
+  #########################################
+
+  on_stt_end:
+    - lambda: 'id(estado_ordis) = 2;'
+    - light.turn_on:
+        id: led_estado
+        red: 100%
+        green: 60%
+        blue: 0%
+        effect: "Respirando"
+
+  #########################################
+  # Respondiendo: verde
+  #########################################
+
+  on_tts_start:
+    - lambda: 'id(estado_ordis) = 3;'
+    - switch.turn_on: speaker_enable
+    - light.turn_on:
+        id: led_estado
+        red: 0%
+        green: 100%
+        blue: 0%
+        effect: "None"
+
+  #########################################
+  # Error: rojo por 1 segundo
+  #########################################
+
+  on_error:
+    - lambda: 'id(estado_ordis) = 0;'
+    - light.turn_on:
+        id: led_estado
+        red: 100%
+        green: 0%
+        blue: 0%
+        effect: "None"
+    - delay: 1s
+    - light.turn_off: led_estado
+
+  ############################################################
+  # FIN DE LA CONVERSACIÓN
+  ############################################################
+  # on_end se dispara cuando Home Assistant termina el pipeline,
+  # NO cuando el audio termina de sonar en el ESP32. Por eso hay
+  # dos esperas:
+  #   1. Hasta que el parlante EMPIECE a sonar (máx. 3s).
+  #   2. Hasta que TERMINE de sonar (máx. ${response_max_time}).
+  # Con una sola espera corta, las respuestas largas se cortaban
+  # a la mitad y el buffer quedaba atascado ("buffer is full").
+
+  on_end:
+    - wait_until:
+        condition:
+          speaker.is_playing:
+        timeout: 3s
+    - wait_until:
+        condition:
+          not:
+            speaker.is_playing:
+        timeout: ${response_max_time}
+
+    # Si la conversación continúa (Ordis hizo una pregunta), el
+    # estado ya volvió a "escuchando"; en ese caso no se toca.
+    - if:
+        condition:
+          lambda: 'return id(estado_ordis) != 1;'
+        then:
+          - lambda: 'id(estado_ordis) = 0;'
+          - light.turn_off: led_estado
+
+    - switch.turn_off: speaker_enable
+
+    # Vuelve a esperar la wake word solo si sigue habiendo
+    # alguien en la habitación.
+    - if:
+        condition:
+          binary_sensor.is_on: presence
+        then:
+          - micro_wake_word.start:
+
+  #########################################
+  # Temporizador terminado
+  #########################################
+
+  on_timer_finished:
+    - script.execute: sonar_ding
+
+############################################################
+# WAKE WORD
+############################################################
+# La wake word está desacoplada del voice_assistant (sin
+# use_wake_word: true): la presencia la enciende y la apaga, y
+# al detectar "Hey Ordis" suena el ding y recién ahí arranca el
+# pipeline. Con use_wake_word: true solo escuchaba mientras el
+# pipeline ya estaba activo.
+# Sin VAD: empeoraba la detección de "Hey Ordis" y no había
+# falsos positivos que corregir.
+
+micro_wake_word:
+
+  microphone: microfono
+
+  on_wake_word_detected:
+    - script.execute: sonar_ding
+    - script.wait: sonar_ding
+    - voice_assistant.start:
+        wake_word: !lambda return wake_word;
+
+  models:
+    # Modelo propio de "Hey Ordis", el mismo que usaba la versión anterior.
+    - model: https://microwakeword.com/api/models/270/manifest.json
